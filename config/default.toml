@@ -81,6 +81,15 @@ app_account = 'hive.blog'
 # images inaccessible unless files are migrated into subdirectories.
 # storage_partitioning = false
 
+# answer hits on an fs store with an empty 200 and 'X-Accel-Redirect:
+# <prefix>/<store>/<key>' (store = 'proxy_store' or 'upload_store') so nginx
+# sends the file; only for requests carrying 'X-Accel-Capable: 1', which nginx
+# sets. nginx maps each '<prefix>/<store>/' to that store's host directory in
+# an internal location, see README
+[accel_redirect]
+enabled = false
+prefix = '/_store'
+
 # blob stores, valid types are: memory, s3
 # the s3 type additionally needs the s3_bucket key to be set and expects
 # the proper AWS credentials to be configured (see aws-sdk for more info)

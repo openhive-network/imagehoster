@@ -287,6 +287,47 @@ supervising that many workers:
   default 30000) is killed with SIGKILL (`worker did not stop in time, killing it`).
 * On SIGTERM or SIGINT the master stops all workers the same way, respawns none, and exits 0.
 
+### Serving store hits through nginx (X-Accel-Redirect)
+
+With `accel_redirect.enabled` (`ACCEL_REDIRECT_ENABLED`, default false), a hit on an `fs` store -
+a stored variant on `/p/...` (and `/<W>x<H>/...`) or an upload on `/<hash>` - is not streamed
+through node when the request carries `X-Accel-Capable: 1`. The service still reads the first
+16 KB, to sniff `Content-Type` and to regenerate an empty stored variant, and then answers 200
+with an empty body, the usual `Content-Type` and `Cache-Control`, and
+`X-Accel-Redirect: <prefix>/<store>/<key>`: `<prefix>` is `accel_redirect.prefix`
+(`ACCEL_REDIRECT_PREFIX`, default `/_store`), `<store>` is `proxy_store` or `upload_store`, and
+`<key>` is the key inside the store (`XX/<hash>...` with `storage_partitioning`). The request
+log line of such a response carries `served: "accel"`; its `ms` does not include the body
+transfer. Requests without the header, memory and s3 stores, and freshly resized images are
+streamed as before.
+
+nginx sets the header and maps each store to its directory on the host:
+
+```nginx
+location / {
+    proxy_set_header X-Accel-Capable 1;
+    proxy_pass ...;
+}
+location /_store/proxy_store/ {
+    internal;
+    alias /storage2/webimages/;
+    sendfile on;
+    aio threads;
+}
+location /_store/upload_store/ {
+    internal;
+    alias /storage2/hiveimages/;
+    sendfile on;
+    aio threads;
+}
+```
+
+nginx discards the upstream body, keeps the upstream `Content-Type` and `Cache-Control` (and
+`Expires`, `Content-Disposition`, `Accept-Ranges`, `Set-Cookie`), takes `Content-Length`,
+`Last-Modified` and `ETag` from the file, and drops the other upstream headers, `X-Request-Id`
+among them. Enable the redirect only once these locations exist; a client can not reach an
+`internal` location directly (404).
+
 
 API
 ---
