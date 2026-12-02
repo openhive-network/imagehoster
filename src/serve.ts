@@ -2,6 +2,7 @@
 
 import streamHead from 'stream-head/dist-es6'
 
+import {accelRedirect} from './accel-redirect'
 import {imageBlacklist} from './blacklist'
 import {getKeyNameFromHash, KoaContext, uploadStore} from './common'
 import {APIError} from './error'
@@ -43,5 +44,9 @@ export async function serveHandler(ctx: KoaContext) {
 
     ctx.response.set('Content-Type', mimeType)
     ctx.response.set('Cache-Control', 'public,max-age=29030400,immutable')
-    ctx.body = stream
+    if (accelRedirect(ctx, 'upload_store', keyName)) {
+        file.destroy()
+    } else {
+        ctx.body = stream
+    }
 }

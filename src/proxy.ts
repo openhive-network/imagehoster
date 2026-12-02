@@ -12,6 +12,7 @@ import {URL} from 'url'
 
 import * as opentracing from 'opentracing'
 
+import {accelRedirect} from './accel-redirect'
 import {imageBlacklist} from './blacklist'
 import {getKeyNameFromHash, KoaContext, proxyStore, uploadStore} from './common'
 import {APIError} from './error'
@@ -780,7 +781,11 @@ export async function proxyHandler(ctx: KoaContext) {
             ctx.set('Cache-Control', tokenBypassed
                 ? 'private, no-store'
                 : 'public,max-age=29030400,immutable')
-            ctx.body = stream
+            if (accelRedirect(ctx, 'proxy_store', imageKey)) {
+                file.destroy()
+            } else {
+                ctx.body = stream
+            }
             streamSpan.finish()
             proxyHandlerSpan.finish()
             return

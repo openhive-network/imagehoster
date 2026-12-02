@@ -38,3 +38,7 @@ max_image_width = 'PROXY_MAX_IMAGE_WIDTH'
 max_image_height = 'PROXY_MAX_IMAGE_HEIGHT'
 max_custom_image_width = 'PROXY_MAX_CUSTOM_IMAGE_WIDTH'
 max_custom_image_height = 'PROXY_MAX_CUSTOM_IMAGE_HEIGHT'
+
+[accel_redirect]
+enabled = {__name = 'ACCEL_REDIRECT_ENABLED', __format = 'json'}
+prefix = 'ACCEL_REDIRECT_PREFIX'
