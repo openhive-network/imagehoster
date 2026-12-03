@@ -10,7 +10,7 @@ variables:
   GIT_SUBMODULE_UPDATE_FLAGS: --remote
 
 default:
-  tags: [public-runner-docker]
+  tags: [public-runner-docker, $RUNNER_TRUST]
 
 # Branch pipelines, except for AIDEV-driven development: ai/<issue>-...,
 # session/<name> and aidev/integration are verified by the suites in
