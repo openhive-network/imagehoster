@@ -108,6 +108,11 @@ class SourceStatusError extends Error {
         super(`Source answered ${ status }`)
         this.name = 'SourceStatusError'
     }
+
+    /** True for a status that asks to try again later (5xx, 408, 429) rather than saying the resource is gone or forbidden. */
+    get transient() {
+        return this.status >= 500 || this.status === 408 || this.status === 429
+    }
 }
 
 function announcedLength(res: http.IncomingMessage) {
@@ -366,7 +371,8 @@ async function fetchOriginal(ctx: KoaContext, url: URL, origKey: string, span: o
 
     const status = res.statusCode || 404
     if (Math.floor(status / 100) !== 2) {
-        throw new APIError({cause: new SourceStatusError(status), code: APIError.Code.InvalidImage})
+        const cause = new SourceStatusError(status)
+        throw new APIError({cause, code: APIError.Code.InvalidImage, transient: cause.transient})
     }
 
     return {data: res.body, contentType: await assertAcceptedImage(res.body)}
@@ -379,8 +385,12 @@ function fetchFailureMarker(error: unknown): {failure: FetchFailure, ttlS: numbe
     }
     const code = APIError.Code[error.code]
     if (error.code === APIError.Code.InvalidImage) {
-        const sourceStatus = error.cause instanceof SourceStatusError ? error.cause.status : undefined
-        return {failure: {code, sourceStatus, deterministic: true}, ttlS: FETCH_FAIL_TTL_S}
+        const sourceError = error.cause instanceof SourceStatusError ? error.cause : undefined
+        const deterministic = !sourceError?.transient
+        return {
+            failure: {code, sourceStatus: sourceError?.status, deterministic},
+            ttlS: deterministic ? FETCH_FAIL_TTL_S : FETCH_FAIL_TRANSIENT_TTL_S
+        }
     }
     if (error.code === APIError.Code.UpstreamError) {
         const deterministic = (error.cause as NodeJS.ErrnoException | undefined)?.code === 'ENOTFOUND'

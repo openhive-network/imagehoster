@@ -1100,6 +1100,8 @@ describe('proxy', function() {
         const deadHost = 'dead-source.invalid'
         const image = fs.readFileSync(path.resolve(__dirname, 'test.jpg'))
         const missing = new Set<string>()
+        /** names the fixture server answers with the given status instead of the image */
+        const failing = new Map<string, number>()
         const requests = new Map<string, number>()
         const records: any[] = []
         const hanging: net.Socket[] = []
@@ -1112,6 +1114,9 @@ describe('proxy', function() {
             requests.set(name, (requests.get(name) || 0) + 1)
             if (missing.has(name)) {
                 res.writeHead(404)
+                res.end()
+            } else if (failing.has(name)) {
+                res.writeHead(failing.get(name)!)
                 res.end()
             } else {
                 res.writeHead(200, {'Content-Length': image.length})
@@ -1275,6 +1280,48 @@ describe('proxy', function() {
             const expired = await later(301, () => proxy(url, 'width=200'))
             assert.equal(expired.body.error.name, 'upstream_error')
             assert.equal(hangs, 2)
+        })
+
+        for (const status of [503, 429]) {
+            it(`should keep a ${ status } source no-store and fetch it again once its transient marker expires`, async function() {
+                skipWithRedis(this)
+                this.slow(1000)
+                const name = `busy-${ status }.jpg`
+                failing.set(name, status)
+                const url = sourceUrl(name)
+                const first = await proxy(url, 'width=100')
+                assert.equal(first.statusCode, 400)
+                assert.equal(first.body.error.name, 'invalid_image')
+                assert.equal(first.headers['cache-control'], 'no-store')
+                assert.equal(requests.get(name), 1)
+
+                const second = await later(299, () => proxy(url, 'width=200'))
+                assert.equal(second.statusCode, 400)
+                assert.equal(second.body.error.name, 'invalid_image')
+                assert.equal(second.headers['cache-control'], 'no-store')
+                assert.equal(requests.get(name), 1)
+                assert.equal((await responseRecord(url, 'fetch-negative')).err_code, 'invalid_image')
+
+                const expired = await later(301, () => proxy(url, 'width=200'))
+                assert.equal(expired.body.error.name, 'invalid_image')
+                assert.equal(requests.get(name), 2)
+            })
+        }
+
+        it('should keep a 403 source deterministic', async function() {
+            skipWithRedis(this)
+            this.slow(1000)
+            failing.set('forbidden.jpg', 403)
+            const url = sourceUrl('forbidden.jpg')
+            const first = await proxy(url, 'width=100')
+            assert.equal(first.body.error.name, 'invalid_image')
+            assert.equal(first.headers['cache-control'], 'public,max-age=600')
+
+            const second = await later(301, () => proxy(url, 'width=200'))
+            assert.equal(second.body.error.name, 'invalid_image')
+            const age = maxAge(second)
+            assert(age > 3200 && age <= 3300, `max-age ${ age }`)
+            assert.equal(requests.get('forbidden.jpg'), 1)
         })
 
         it('should fetch, store and serve a recovered source once its marker expires', async function() {
