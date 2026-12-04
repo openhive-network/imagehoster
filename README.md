@@ -156,10 +156,13 @@ A fetch of a proxied original that fails is remembered for its original
 | `proxy_fetch_fail_ttl_s` | `PROXY_FETCH_FAIL_TTL_S` | `3600` | seconds a deterministic failure is remembered |
 | `proxy_fetch_fail_transient_ttl_s` | `PROXY_FETCH_FAIL_TRANSIENT_TTL_S` | `300` | seconds a transient failure is remembered |
 
-Deterministic failures are a non-2xx answer or an unaccepted format from the
-source (400 `invalid_image`) and a source host that does not resolve
-(`ENOTFOUND`, 400 `upstream_error`). Every other `upstream_error` (connect or
-response timeout, reset, short response) is transient. An oversize source is not
+Deterministic failures are a non-2xx answer that says the image is gone or
+forbidden (a 4xx other than 408 and 429, e.g. 403, 404, 410) or an unaccepted
+format from the source (400 `invalid_image`), and a source host that does not
+resolve (`ENOTFOUND`, 400 `upstream_error`). Transient failures are a source
+answer that asks to try again later (5xx, 408 or 429; 400 `invalid_image`,
+`no-store` from the first request on) and every other `upstream_error` (connect
+or response timeout, reset, short response). An oversize source is not
 remembered here, it keeps its 413 described above. While a failure is
 remembered, a request for any variant of the original that is not in the store
 gets the same error without a fetch, and its response log line has
