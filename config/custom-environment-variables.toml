@@ -17,6 +17,8 @@ redis_url = 'REDIS_URL'
 rpc_node = 'RPC_NODE'
 proxy_fetch_max_bytes = 'PROXY_FETCH_MAX_BYTES'
 proxy_store_original_max_bytes = 'PROXY_STORE_ORIGINAL_MAX_BYTES'
+proxy_fetch_fail_ttl_s = 'PROXY_FETCH_FAIL_TTL_S'
+proxy_fetch_fail_transient_ttl_s = 'PROXY_FETCH_FAIL_TRANSIENT_TTL_S'
 
 [whitelist]
 apiUrl = 'WHITELIST_API_URL'

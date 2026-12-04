@@ -15,7 +15,8 @@ import * as util from 'util'
 import * as zlib from 'zlib'
 
 import {app} from './../src/app'
-import {getKeyNameFromHash, proxyStore, uploadStore} from './../src/common'
+import {ensureRedis, getKeyNameFromHash, proxyStore, uploadStore} from './../src/common'
+import {logger} from './../src/logger'
 import {imageBlacklist} from './../src/blacklist'
 import {readStream, storeExists, storeWrite, base58Enc} from './../src/utils'
 
@@ -1088,6 +1089,300 @@ describe('proxy', function() {
                 assert.equal(attempts.length, 2)
                 assert.equal(attempts[1].fallback, 'timeout')
                 assert(Date.parse(readMarker(imageKey).time) > Date.parse(marker.time), 'marker was not rewritten')
+            })
+        })
+    })
+
+    describe('failed fetches', function() {
+        const fixturePort = port + 20
+        const resetPort = port + 21
+        const hangPort = port + 22
+        const deadHost = 'dead-source.invalid'
+        const image = fs.readFileSync(path.resolve(__dirname, 'test.jpg'))
+        const missing = new Set<string>()
+        const requests = new Map<string, number>()
+        const records: any[] = []
+        const hanging: net.Socket[] = []
+        let resets = 0
+        let hangs = 0
+        let lookups = 0
+
+        const fixtureServer = http.createServer((req, res) => {
+            const name = (req.url || '').slice(1)
+            requests.set(name, (requests.get(name) || 0) + 1)
+            if (missing.has(name)) {
+                res.writeHead(404)
+                res.end()
+            } else {
+                res.writeHead(200, {'Content-Length': image.length})
+                res.end(image)
+            }
+        })
+        const resetServer = net.createServer((socket) => {
+            resets++
+            socket.resetAndDestroy()
+        })
+        // accepts and never answers, so the fetch runs into its response timeout
+        const hangServer = net.createServer((socket) => {
+            hangs++
+            hanging.push(socket)
+        })
+
+        // net resolves through dns.lookup at connect time
+        const dnsModule = require('dns')
+        const realLookup = dnsModule.lookup
+        before(function() {
+            dnsModule.lookup = (hostname: string, ...args: any[]) => {
+                if (hostname !== deadHost) {
+                    return realLookup(hostname, ...args)
+                }
+                lookups++
+                const error = Object.assign(new Error(`getaddrinfo ENOTFOUND ${ hostname }`), {code: 'ENOTFOUND', hostname})
+                process.nextTick(args[args.length - 1], error)
+            }
+            logger.addStream({type: 'raw', level: 'info', stream: {write: (record: any) => records.push(record)} as any})
+        })
+        after(function() { dnsModule.lookup = realLookup })
+
+        before((done) => { fixtureServer.listen(fixturePort, '127.0.0.1', done) })
+        after((done) => { fixtureServer.close(done) })
+        before((done) => { resetServer.listen(resetPort, '127.0.0.1', done) })
+        after((done) => { resetServer.close(done) })
+        before((done) => { hangServer.listen(hangPort, '127.0.0.1', done) })
+        after((done) => {
+            hanging.forEach((socket) => socket.destroy())
+            hangServer.close(done)
+        })
+
+        function sourceUrl(name: string) {
+            return `http://localhost:${ fixturePort }/${ name }`
+        }
+
+        function proxy(url: string, query: string, servicePort = port) {
+            return needle('get', `http://localhost:${ servicePort }/p/${ base58Enc(url) }?${ query }`)
+        }
+
+        /** The response log line of url with the given store, waiting for it to be written. */
+        async function responseRecord(url: string, store: string) {
+            const requestPath = `/p/${ base58Enc(url) }`
+            for (let attempt = 0; attempt < 50; attempt++) {
+                const record = records.find((r) => r.msg === 'response' && r.path === requestPath && r.store === store)
+                if (record) {
+                    return record
+                }
+                await new Promise((resolve) => setTimeout(resolve, 10))
+            }
+            assert.fail(`no response logged for ${ requestPath } with store ${ store }`)
+        }
+
+        function maxAge(res: any) {
+            const match = /^public, max-age=(\d+)$/.exec(res.headers['cache-control'])
+            assert(match, `Cache-Control ${ res.headers['cache-control'] }`)
+            return Number(match![1])
+        }
+
+        /** Run block with the clock seconds ahead, as the per-worker markers see it. */
+        async function later<T>(seconds: number, block: () => Promise<T>) {
+            const realNow = Date.now
+            Date.now = () => realNow() + seconds * 1000
+            try {
+                return await block()
+            } finally {
+                Date.now = realNow
+            }
+        }
+
+        function skipWithRedis(context: Mocha.Context) {
+            if (require('config').has('redis_url')) {
+                context.skip()
+            }
+        }
+
+        it('should answer any size of a 404 source from its marker, cacheably', async function() {
+            this.slow(1000)
+            missing.add('gone.jpg')
+            const url = sourceUrl('gone.jpg')
+            const first = await proxy(url, 'width=100')
+            assert.equal(first.statusCode, 400)
+            assert.equal(first.body.error.name, 'invalid_image')
+            assert.equal(requests.get('gone.jpg'), 1)
+            assert.equal((await responseRecord(url, 'fetch')).status, 400)
+
+            const second = await proxy(url, 'width=200&height=50')
+            assert.equal(second.statusCode, 400)
+            assert.equal(second.body.error.name, 'invalid_image')
+            assert.equal(requests.get('gone.jpg'), 1)
+            const age = maxAge(second)
+            assert(age > 3500 && age <= 3600, `max-age ${ age }`)
+            const record = await responseRecord(url, 'fetch-negative')
+            assert.equal(record.status, 400)
+            assert.equal(record.err_code, 'invalid_image')
+        })
+
+        it('should not resolve a dead host again until its marker expires', async function() {
+            skipWithRedis(this)
+            const url = `http://${ deadHost }/image.jpg`
+            const first = await proxy(url, 'width=100')
+            assert.equal(first.statusCode, 400)
+            assert.equal(first.body.error.name, 'upstream_error')
+            assert.equal(first.headers['cache-control'], 'no-store')
+            assert.equal(lookups, 1)
+
+            const second = await proxy(url, 'width=200')
+            assert.equal(second.statusCode, 400)
+            assert.equal(second.body.error.name, 'upstream_error')
+            assert(maxAge(second) <= 3600)
+            assert.equal(lookups, 1)
+
+            const almost = await later(3599, () => proxy(url, 'width=300'))
+            assert.equal(almost.body.error.name, 'upstream_error')
+            assert(maxAge(almost) <= 1, `max-age ${ maxAge(almost) }`)
+            assert.equal(lookups, 1)
+
+            const expired = await later(3601, () => proxy(url, 'width=300'))
+            assert.equal(expired.body.error.name, 'upstream_error')
+            assert.equal(lookups, 2)
+        })
+
+        it('should keep a reset source no-store and refuse it from its marker', async function() {
+            this.slow(1000)
+            const url = `http://localhost:${ resetPort }/image.jpg`
+            const first = await proxy(url, 'width=100')
+            assert.equal(first.body.error.name, 'upstream_error')
+            assert.equal(resets, 1)
+            const second = await proxy(url, 'width=200')
+            assert.equal(second.statusCode, 400)
+            assert.equal(second.body.error.name, 'upstream_error')
+            assert.equal(second.headers['cache-control'], 'no-store')
+            assert.equal(resets, 1)
+            await responseRecord(url, 'fetch-negative')
+        })
+
+        it('should fetch a timed out source again once its transient marker expires', async function() {
+            skipWithRedis(this)
+            this.timeout(30000)
+            this.slow(12000)
+            const url = `http://localhost:${ hangPort }/image.jpg`
+            const first = await proxy(url, 'width=100')
+            assert.equal(first.body.error.name, 'upstream_error')
+            assert.equal(hangs, 1)
+
+            const second = await later(299, () => proxy(url, 'width=200'))
+            assert.equal(second.body.error.name, 'upstream_error')
+            assert.equal(second.headers['cache-control'], 'no-store')
+            assert.equal(hangs, 1)
+
+            const expired = await later(301, () => proxy(url, 'width=200'))
+            assert.equal(expired.body.error.name, 'upstream_error')
+            assert.equal(hangs, 2)
+        })
+
+        it('should fetch, store and serve a recovered source once its marker expires', async function() {
+            skipWithRedis(this)
+            this.slow(2000)
+            missing.add('recovering.jpg')
+            const url = sourceUrl('recovering.jpg')
+            assert.equal((await proxy(url, 'width=100')).statusCode, 400)
+            missing.delete('recovering.jpg')
+            assert.equal((await proxy(url, 'width=100')).statusCode, 400)
+            assert.equal(requests.get('recovering.jpg'), 1)
+
+            const recovered = await later(3601, () => proxy(url, 'width=100'))
+            assert.equal(recovered.statusCode, 200)
+            assert.equal((await sharp(recovered.body).metadata()).width, 100)
+            assert.equal(requests.get('recovering.jpg'), 2)
+            assert(await storeExists(proxyStore, originalKey(url)), 'original was not stored')
+
+            const variant = await proxy(url, 'width=200')
+            assert.equal(variant.statusCode, 200)
+            assert.equal((await sharp(variant.body).metadata()).width, 200)
+            assert.equal(requests.get('recovering.jpg'), 2)
+        })
+
+        it('should keep the marker of a failed fetch in redis (requires Redis)', async function() {
+            const client = await ensureRedis()
+            if (!client) {
+                this.skip()
+                return
+            }
+            missing.add('redis-gone.jpg')
+            const url = sourceUrl('redis-gone.jpg')
+            assert.equal((await proxy(url, 'width=100')).body.error.name, 'invalid_image')
+            const key = `fetchfail:${ originalKey(url) }`
+            const marker = JSON.parse((await client.get(key))!)
+            assert.equal(marker.code, 'InvalidImage')
+            assert.equal(marker.sourceStatus, 404)
+            assert.equal(marker.deterministic, true)
+            const ttl = await client.ttl(key)
+            assert(ttl > 3500 && ttl <= 3600, `ttl ${ ttl }`)
+
+            const second = await proxy(url, 'width=200')
+            assert.equal(second.body.error.name, 'invalid_image')
+            assert(maxAge(second) <= ttl)
+            assert.equal(requests.get('redis-gone.jpg'), 1)
+
+            await client.del(key)
+            missing.delete('redis-gone.jpg')
+            assert.equal((await proxy(url, 'width=200')).statusCode, 200)
+            assert.equal(requests.get('redis-gone.jpg'), 2)
+        })
+
+        describe('with both TTLs 0', function() {
+            this.timeout(60000)
+            const servicePort = port + 23
+            const output: any[] = []
+            let child: ChildProcess
+
+            before(async function() {
+                child = spawn(process.execPath, ['-r', 'ts-node/register', 'src/app.ts'], {
+                    cwd: path.resolve(__dirname, '..'),
+                    env: {
+                        ...process.env,
+                        NODE_ENV: 'test',
+                        TS_NODE_TRANSPILE_ONLY: 'true',
+                        LOG_LEVEL: 'info',
+                        PORT: String(servicePort),
+                        NUM_WORKERS: '1',
+                        PROXY_FETCH_FAIL_TTL_S: '0',
+                        PROXY_FETCH_FAIL_TRANSIENT_TTL_S: '0'
+                    },
+                    stdio: ['ignore', 'pipe', 'inherit']
+                })
+                let buffer = ''
+                child.stdout!.on('data', (chunk: Buffer) => {
+                    const lines = (buffer + chunk.toString()).split('\n')
+                    buffer = lines.pop()!
+                    for (const line of lines) {
+                        try {
+                            output.push(JSON.parse(line))
+                        } catch (error) {
+                            continue
+                        }
+                    }
+                })
+                const deadline = Date.now() + 30000
+                while (!output.some((r) => r.msg === `listening on port ${ servicePort }`)) {
+                    assert(child.exitCode === null && Date.now() < deadline, 'service did not start')
+                    await new Promise((resolve) => setTimeout(resolve, 100))
+                }
+            })
+            after(function() { child.kill('SIGKILL') })
+
+            it('should fetch a failing source on every request', async function() {
+                this.slow(2000)
+                missing.add('disabled.jpg')
+                const url = sourceUrl('disabled.jpg')
+                const resetUrl = `http://localhost:${ resetPort }/disabled.jpg`
+                const resetsBefore = resets
+                for (const width of [100, 200]) {
+                    const res = await proxy(url, `width=${ width }`, servicePort)
+                    assert.equal(res.body.error.name, 'invalid_image')
+                    assert.equal(res.headers['cache-control'], 'public,max-age=600')
+                    assert.equal((await proxy(resetUrl, `width=${ width }`, servicePort)).body.error.name, 'upstream_error')
+                }
+                assert.equal(requests.get('disabled.jpg'), 2)
+                assert.equal(resets - resetsBefore, 2)
+                assert(!output.some((r) => r.store === 'fetch-negative'), 'a request was answered from a marker')
             })
         })
     })

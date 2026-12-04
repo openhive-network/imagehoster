@@ -65,6 +65,16 @@ proxy_fetch_max_bytes = 50000000 # 50mb
 # variants are, and a '<origKey>.source' object records what the original was
 proxy_store_original_max_bytes = 15000000 # 15mb
 
+# seconds a failed fetch of a proxied original is remembered, by origKey: until
+# then requests for any variant of it get the same error without a fetch, logged
+# as store=fetch-negative. Deterministic failures (non-2xx source answer,
+# unaccepted format, unresolvable host) are also cacheable at the edge for the
+# remaining time; transient ones (timeout, reset, short response) stay no-store.
+# Kept in redis (keys 'fetchfail:<origKey>') when redis_url is set, otherwise
+# per worker in memory. 0 disables a class
+proxy_fetch_fail_ttl_s = 3600
+proxy_fetch_fail_transient_ttl_s = 300
+
 # redis db used for ratelimiting uploads
 # redis_url = 'redis://localhost'
 

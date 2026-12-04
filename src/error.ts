@@ -48,6 +48,8 @@ interface APIErrorOptions {
     code?: ErrorCode,
     info?: {[key: string]: string},
     message?: string,
+    /** Overrides whether the code counts as transient, see TransientErrors. */
+    transient?: boolean,
 }
 
 export class APIError extends Error {
@@ -85,6 +87,7 @@ export class APIError extends Error {
     public readonly cause?: Error
     public readonly code: ErrorCode
     public readonly info?: {[key: string]: string}
+    public readonly transient: boolean
 
     constructor(options: APIErrorOptions) {
         const code = options.code !== undefined ? options.code : ErrorCode.InternalError
@@ -92,6 +95,7 @@ export class APIError extends Error {
         this.cause = options.cause
         this.code = code
         this.info = options.info
+        this.transient = options.transient !== undefined ? options.transient : TransientErrors.has(code)
         this.name = 'APIError'
     }
 
@@ -132,7 +136,7 @@ export async function errorMiddleware(ctx: KoaContext, next: () => Promise<any>)
         // Prevent CDNs from caching transient errors (e.g. upstream timeouts).
         // Deterministic errors (blacklisted, invalid URL) keep whatever
         // Cache-Control was set by the handler.
-        if (TransientErrors.has((error as APIError).code)) {
+        if ((error as APIError).transient) {
             ctx.set('Cache-Control', 'no-store')
         }
         ctx.app.emit('error', error, ctx.app)
