@@ -146,6 +146,35 @@ markers are listed by
 find <proxy_store.path> -name '*.source'
 ```
 
+### Failed proxy fetches
+
+A fetch of a proxied original that fails is remembered for its original
+(`origKey`), whatever size was asked for:
+
+| key | env | default | |
+|---|---|---|---|
+| `proxy_fetch_fail_ttl_s` | `PROXY_FETCH_FAIL_TTL_S` | `3600` | seconds a deterministic failure is remembered |
+| `proxy_fetch_fail_transient_ttl_s` | `PROXY_FETCH_FAIL_TRANSIENT_TTL_S` | `300` | seconds a transient failure is remembered |
+
+Deterministic failures are a non-2xx answer or an unaccepted format from the
+source (400 `invalid_image`) and a source host that does not resolve
+(`ENOTFOUND`, 400 `upstream_error`). Every other `upstream_error` (connect or
+response timeout, reset, short response) is transient. An oversize source is not
+remembered here, it keeps its 413 described above. While a failure is
+remembered, a request for any variant of the original that is not in the store
+gets the same error without a fetch, and its response log line has
+`store: 'fetch-negative'` instead of `store: 'fetch'`. A deterministic refusal
+carries `Cache-Control: public, max-age=<seconds left>`, a transient one
+`no-store`. A successful fetch forgets the failure. Stored originals and
+variants are served without looking at it, and the blacklist and whitelist are
+checked before it.
+
+With `redis_url` set the failures are shared by all workers as redis keys
+`fetchfail:<origKey>` with the TTL as expiry; without redis, or when a redis
+command fails, each worker keeps them in memory, up to 10,000 originals.
+`0` disables a class: such failures are fetched again on every request, as
+before.
+
 ### Empty stored results
 
 A stored resized result with no content is treated as missing: the proxy logs a

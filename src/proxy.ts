@@ -16,6 +16,7 @@ import {accelRedirect} from './accel-redirect'
 import {imageBlacklist} from './blacklist'
 import {getKeyNameFromHash, KoaContext, proxyStore, uploadStore} from './common'
 import {APIError} from './error'
+import {clearFetchFailure, FetchFailure, getFetchFailure, recordFetchFailure} from './fetch-failures'
 import {assertAcceptedImage} from './image-policy'
 import {assertPublicUrl, base58Dec, mimeMagic, readStream, storeExists, storeRemove, storeWrite} from './utils'
 import {domainAllowlist} from './allowlist'
@@ -61,6 +62,13 @@ const ANIMATED_GIF_EFFORT = configInteger('animated_gif_effort', 1, 10)
 const PROXY_FETCH_MAX_BYTES = configInteger('proxy_fetch_max_bytes', 1)
 const PROXY_STORE_ORIGINAL_MAX_BYTES = configInteger('proxy_store_original_max_bytes', 0)
 
+// how long a failed fetch of an original is answered from its failure marker
+// instead of fetching again: deterministic failures (non-2xx answer,
+// unaccepted format, unresolvable host) and transient ones; 0 disables a class
+const FETCH_FAIL_TTL_S = configInteger('proxy_fetch_fail_ttl_s', 0)
+const FETCH_FAIL_TRANSIENT_TTL_S = configInteger('proxy_fetch_fail_transient_ttl_s', 0)
+const FETCH_FAIL_ENABLED = FETCH_FAIL_TTL_S > 0 || FETCH_FAIL_TRANSIENT_TTL_S > 0
+
 // the edge serves a refusal of an oversize source for a day instead of
 // fetching the source again on every view
 const PAYLOAD_TOO_LARGE_CACHE_CONTROL = 'public, max-age=86400'
@@ -91,6 +99,14 @@ class OversizeResponseError extends Error {
     ) {
         super(`Response of ${ announcedBytes !== undefined ? announcedBytes : `over ${ receivedBytes }` } bytes exceeds ${ maxBytes }`)
         this.name = 'OversizeResponseError'
+    }
+}
+
+/** A source answer with a non-2xx status. */
+class SourceStatusError extends Error {
+    constructor(public readonly status: number) {
+        super(`Source answered ${ status }`)
+        this.name = 'SourceStatusError'
     }
 }
 
@@ -348,11 +364,55 @@ async function fetchOriginal(ctx: KoaContext, url: URL, origKey: string, span: o
         throw new APIError({code: APIError.Code.PayloadTooLarge})
     }
 
-    if (Math.floor((res.statusCode || 404) / 100) !== 2) {
-        throw new APIError({code: APIError.Code.InvalidImage})
+    const status = res.statusCode || 404
+    if (Math.floor(status / 100) !== 2) {
+        throw new APIError({cause: new SourceStatusError(status), code: APIError.Code.InvalidImage})
     }
 
     return {data: res.body, contentType: await assertAcceptedImage(res.body)}
+}
+
+/** The failure marker for an error of fetchOriginal and its TTL, undefined for an error not remembered. */
+function fetchFailureMarker(error: unknown): {failure: FetchFailure, ttlS: number} | undefined {
+    if (!(error instanceof APIError)) {
+        return undefined
+    }
+    const code = APIError.Code[error.code]
+    if (error.code === APIError.Code.InvalidImage) {
+        const sourceStatus = error.cause instanceof SourceStatusError ? error.cause.status : undefined
+        return {failure: {code, sourceStatus, deterministic: true}, ttlS: FETCH_FAIL_TTL_S}
+    }
+    if (error.code === APIError.Code.UpstreamError) {
+        const deterministic = (error.cause as NodeJS.ErrnoException | undefined)?.code === 'ENOTFOUND'
+        return {failure: {code, deterministic}, ttlS: deterministic ? FETCH_FAIL_TTL_S : FETCH_FAIL_TRANSIENT_TTL_S}
+    }
+    return undefined
+}
+
+/**
+ * Refuse with the error of a live failure marker of origKey. The edge may
+ * cache a deterministic refusal for as long as the marker lives.
+ */
+async function refuseFailedFetch(ctx: KoaContext, origKey: string) {
+    const marker = await getFetchFailure(origKey)
+    if (!marker) {
+        return
+    }
+    const code = APIError.Code[marker.code as keyof typeof APIError.Code]
+    if (code === undefined) {
+        ctx.log.warn({orig_key: origKey, code: marker.code}, 'ignoring fetch failure marker of %s with unknown code', origKey)
+        return
+    }
+    ctx.tag({store: 'fetch-negative'})
+    ctx.log.debug({
+        orig_key: origKey,
+        source_status: marker.sourceStatus,
+        remaining_s: marker.remainingS
+    }, 'fetch of %s failed recently, not fetching again', origKey)
+    if (marker.deterministic) {
+        ctx.set('Cache-Control', `public, max-age=${ marker.remainingS }`)
+    }
+    throw new APIError({code, transient: !marker.deterministic})
 }
 
 /**
@@ -811,12 +871,27 @@ export async function proxyHandler(ctx: KoaContext) {
         readSpan.finish()
     } else {
         APIError.assert(origIsUpload === false, 'Upload not found')
+        if (FETCH_FAIL_ENABLED) {
+            await refuseFailedFetch(ctx, origKey)
+        }
         ctx.tag({store: 'fetch'})
         ctx.log.debug({url: url.toString()}, 'fetching image')
 
         const fetchSourceSpan = tracer.startSpan('fetch image from source', {childOf: proxyHandlerSpan})
         const fetchStart = Date.now()
-        const fetched = await fetchOriginal(ctx, url, origKey, fetchSourceSpan)
+        let fetched: EncodedImage
+        try {
+            fetched = await fetchOriginal(ctx, url, origKey, fetchSourceSpan)
+        } catch (error) {
+            const marker = fetchFailureMarker(error)
+            if (marker) {
+                await recordFetchFailure(origKey, marker.failure, marker.ttlS)
+            }
+            throw error
+        }
+        if (FETCH_FAIL_ENABLED) {
+            await clearFetchFailure(origKey)
+        }
         const fetchMs = Date.now() - fetchStart
         origData = fetched.data
         contentType = fetched.contentType

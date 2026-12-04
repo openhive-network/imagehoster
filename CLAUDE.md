@@ -38,6 +38,7 @@ src/
 ├── blacklist.ts        # URL and account blacklists
 ├── common.ts           # Shared instances (RPC client, Redis, blob stores)
 ├── error.ts            # APIError class and error middleware
+├── fetch-failures.ts   # Negative cache of failed proxy fetches (redis or per-worker memory)
 ├── logger.ts           # Bunyan logging and request logger middleware
 ├── utils.ts            # Base58 encoding, MIME detection, store helpers
 └── version.ts          # Build version
