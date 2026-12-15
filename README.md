@@ -436,8 +436,13 @@ The options are set as query-strings and control how the image is transformed be
     * `png` - Use PNG encoding.
     * `webp` - Use WebP encoding.
     * `gif` - Use GIF encoding.
+  * `enc` - Encoder profile, a versioned set of encoder settings. Any value other than a defined profile number (`0` or `1`) is refused with 400 `invalid_param`. A profile above 0 is part of the stored variant's key, so changing profiles gives a new variant and leaves existing ones untouched. Ignored for `format=match`, which always keeps the profile 0 key and bytes.
+    * `0` *default* - sharp's defaults: WebP is lossy at quality 80 (alpha quality 100).
+    * `1` - WebP of a single-frame PNG or GIF source is lossless; WebP of any other source, and animated WebP, is lossy at quality 85 with smart subsampling (alpha quality 100). JPEG, PNG and GIF output is encoded as in profile 0.
 
 If only `width` or `height` are given their counterpart will be calculated based on the upstream image aspect ratio.
+
+Rollout of a new encoder profile: deploy the server before any client sends it. An older imagehoster ignores unknown query parameters, so a request with `enc=1` it answers gets profile 0 output, which a CDN then caches as immutable under the `enc=1` URL.
 
 ##### Examples
 
