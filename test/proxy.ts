@@ -1093,6 +1093,227 @@ describe('proxy', function() {
         })
     })
 
+    describe('encoder profiles', function() {
+        const fixturePort = port + 30
+        const fixtures = new Map<string, Buffer>()
+        const requests = new Map<string, number>()
+        const jpeg = fs.readFileSync(path.resolve(__dirname, 'test.jpg'))
+        const fixtureServer = http.createServer((req, res) => {
+            const name = req.url || ''
+            requests.set(name, (requests.get(name) || 0) + 1)
+            const data = fixtures.get(name)
+            if (data) {
+                res.writeHead(200, {'Content-Length': data.length})
+                res.end(data)
+            } else {
+                res.writeHead(404)
+                res.end()
+            }
+        })
+
+        before((done) => { fixtureServer.listen(fixturePort, '127.0.0.1', done) })
+        after((done) => { fixtureServer.close(done) })
+
+        function serve(name: string, data: Buffer) {
+            fixtures.set(`/${ name }`, data)
+            return `http://localhost:${ fixturePort }/${ name }`
+        }
+
+        function proxy(url: string, query: string) {
+            return needle('get', `http://localhost:${ port }/p/${ base58Enc(url) }?${ query }`)
+        }
+
+        function stored(key: string) {
+            return readStream(proxyStore.createReadStream(key))
+        }
+
+        /** The chunk ids in a WebP's RIFF container. */
+        function riffChunks(data: Buffer) {
+            assert.equal(data.toString('ascii', 0, 4), 'RIFF')
+            assert.equal(data.toString('ascii', 8, 12), 'WEBP')
+            const chunks: string[] = []
+            for (let offset = 12; offset + 8 <= data.length;) {
+                const size = data.readUInt32LE(offset + 4)
+                chunks.push(data.toString('ascii', offset, offset + 4))
+                offset += 8 + size + (size & 1)
+            }
+            return chunks
+        }
+
+        function assertLossless(data: Buffer) {
+            const chunks = riffChunks(data)
+            assert(chunks.includes('VP8L'), `no VP8L chunk in ${ chunks }`)
+            assert(!chunks.includes('VP8 '), `VP8 chunk in ${ chunks }`)
+        }
+
+        /** The options of every webp() call made while run runs, and its result. */
+        async function webpCalls<T>(run: () => Promise<T>): Promise<{calls: any[], result: T}> {
+            const webp = sharp.prototype.webp
+            const calls: any[] = []
+            sharp.prototype.webp = function(this: any, options: any) {
+                calls.push(options)
+                return webp.call(this, options)
+            }
+            try {
+                return {calls, result: await run()}
+            } finally {
+                sharp.prototype.webp = webp
+            }
+        }
+
+        /** Gradients with alpha from 64 to 255, no pixel fully transparent. */
+        function rgba(width: number, height: number) {
+            const raw = Buffer.alloc(width * height * 4)
+            for (let y = 0; y < height; y++) {
+                for (let x = 0; x < width; x++) {
+                    const offset = (y * width + x) * 4
+                    raw[offset] = x * 255 / width
+                    raw[offset + 1] = y * 255 / height
+                    raw[offset + 2] = (x * y) & 255
+                    raw[offset + 3] = 64 + (x + y) * 191 / (width + height)
+                }
+            }
+            return sharp(raw, {raw: {width, height, channels: 4}})
+        }
+
+        let png: Buffer
+        let transparentPng: Buffer
+        let gif: Buffer
+        let animatedGif: Buffer
+
+        before(async function() {
+            png = await rgba(320, 200).flatten({background: '#ffffff'}).png().toBuffer()
+            transparentPng = await rgba(64, 48).png().toBuffer()
+            gif = await rgba(320, 200).flatten({background: '#ffffff'}).gif().toBuffer()
+            const frames = await Promise.all(['#000000', '#404040', '#808080'].map(
+                (background) => rgba(80, 60).flatten({background}).png().toBuffer()
+            ))
+            animatedGif = await sharp(frames, {join: {animated: true}}).gif({effort: 1}).toBuffer()
+        })
+
+        it('should keep profile 0 for an absent or zero enc', async function() {
+            this.slow(2000)
+            const absentUrl = serve('absent.jpg', jpeg)
+            const zeroUrl = serve('zero.jpg', jpeg)
+            const absent = await webpCalls(() => proxy(absentUrl, 'format=webp&mode=fit&width=100'))
+            const zero = await webpCalls(() => proxy(zeroUrl, 'format=webp&mode=fit&width=100&enc=0'))
+            assert.equal(absent.result.statusCode, 200)
+            assert.equal(zero.result.statusCode, 200)
+            assert.deepEqual(absent.calls[absent.calls.length - 1], {force: true})
+            assert.deepEqual(zero.calls, absent.calls)
+            assert(Buffer.from(zero.result.body).equals(absent.result.body), 'enc=0 bytes differ')
+            assert(Buffer.from(absent.result.body).equals(await stored(`${ originalKey(absentUrl) }_Fit_WEBP_100`)))
+            assert(Buffer.from(zero.result.body).equals(await stored(`${ originalKey(zeroUrl) }_Fit_WEBP_100`)))
+            assert.equal(await storeExists(proxyStore, `${ originalKey(zeroUrl) }_Fit_WEBP0_100`), false)
+        })
+
+        it('should encode a PNG source lossless under profile 1', async function() {
+            this.slow(2000)
+            const url = serve('opaque.png', png)
+            const res = await proxy(url, 'format=webp&mode=fit&width=100&enc=1')
+            assert.equal(res.statusCode, 200)
+            assert.equal(res.headers['content-type'], 'image/webp')
+            assertLossless(res.body)
+            assert.equal((await sharp(res.body).metadata()).width, 100)
+            assert(Buffer.from(res.body).equals(await stored(`${ originalKey(url) }_Fit_WEBP1_100`)))
+            assert.equal(await storeExists(proxyStore, `${ originalKey(url) }_Fit_WEBP_100`), false)
+        })
+
+        it('should keep the alpha of a transparent PNG under profile 1', async function() {
+            this.slow(2000)
+            const res = await proxy(serve('transparent.png', transparentPng), 'format=webp&mode=fit&width=100&enc=1')
+            assert.equal(res.statusCode, 200)
+            assertLossless(res.body)
+            const output = await sharp(res.body).raw().toBuffer({resolveWithObject: true})
+            assert.equal(output.info.channels, 4)
+            assert.equal(output.info.width, 64)
+            assert(output.data.equals(await sharp(transparentPng).raw().toBuffer()), 'pixels changed')
+        })
+
+        it('should encode a single-frame GIF source lossless under profile 1', async function() {
+            this.slow(2000)
+            const url = serve('single.gif', gif)
+            const res = await proxy(url, 'format=webp&mode=fit&width=100&enc=1')
+            assert.equal(res.statusCode, 200)
+            assertLossless(res.body)
+            assert.equal((await sharp(res.body).metadata()).width, 100)
+            assert(Buffer.from(res.body).equals(await stored(`${ originalKey(url) }_Fit_WEBP1_100`)))
+        })
+
+        it('should encode a JPEG source at quality 85 with smart subsampling under profile 1', async function() {
+            this.slow(2000)
+            const url = serve('lossy.jpg', jpeg)
+            const {calls, result: res} = await webpCalls(() => proxy(url, 'format=webp&mode=fit&width=100&enc=1'))
+            assert.equal(res.statusCode, 200)
+            const chunks = riffChunks(res.body)
+            assert(chunks.includes('VP8 '), `no VP8 chunk in ${ chunks }`)
+            assert(!chunks.includes('VP8L'), `VP8L chunk in ${ chunks }`)
+            assert.deepEqual(calls[calls.length - 1], {quality: 85, smartSubsample: true, alphaQuality: 100, force: true})
+            assert(Buffer.from(res.body).equals(await stored(`${ originalKey(url) }_Fit_WEBP1_100`)))
+            const profile0 = await proxy(serve('lossy-0.jpg', jpeg), 'format=webp&mode=fit&width=100')
+            assert(!Buffer.from(res.body).equals(profile0.body), 'profile 1 bytes equal profile 0')
+        })
+
+        it('should encode an animation lossy under profile 1', async function() {
+            this.slow(2000)
+            const url = serve('animated.gif', animatedGif)
+            const {calls, result: res} = await webpCalls(() => proxy(url, 'format=webp&mode=fit&width=40&enc=1'))
+            assert.equal(res.statusCode, 200)
+            assert.equal(res.headers['content-type'], 'image/webp')
+            const meta = await sharp(res.body).metadata()
+            assert.equal(meta.pages, 3)
+            assert.equal(meta.width, 40)
+            assert.deepEqual(calls[calls.length - 1], {quality: 85, smartSubsample: true, alphaQuality: 100})
+            assert(Buffer.from(res.body).equals(await stored(`${ originalKey(url) }_Fit_WEBP1_40`)))
+        })
+
+        it('should key a cover crop by profile', async function() {
+            this.slow(2000)
+            const url = serve('card.jpg', jpeg)
+            const res = await proxy(url, 'format=webp&width=256&height=512&enc=1')
+            assert.equal(res.statusCode, 200)
+            const meta = await sharp(res.body).metadata()
+            assert.equal(meta.width, 256)
+            assert.equal(meta.height, 512)
+            assert(Buffer.from(res.body).equals(await stored(`${ originalKey(url) }_Cover_WEBP1_256_512`)))
+        })
+
+        it('should ignore enc for format=match', async function() {
+            this.slow(2000)
+            const plain = await proxy(serve('match.png', png), 'format=match&mode=fit&width=100')
+            const url = serve('match-enc.png', png)
+            const withEnc = await webpCalls(() => proxy(url, 'format=match&mode=fit&width=100&enc=1'))
+            assert.equal(withEnc.result.statusCode, 200)
+            assert.equal(withEnc.result.headers['content-type'], 'image/png')
+            assert(Buffer.from(withEnc.result.body).equals(plain.body), 'match bytes differ')
+            assert(Buffer.from(withEnc.result.body).equals(await stored(`${ originalKey(url) }_100x0`)))
+            assert.deepEqual(withEnc.calls, [{alphaQuality: 100, force: false}])
+        })
+
+        it('should key a JPEG by profile and keep its encoding', async function() {
+            this.slow(2000)
+            const url = serve('as-jpeg.jpg', jpeg)
+            const res = await proxy(url, 'format=jpeg&width=100&height=100&enc=1')
+            assert.equal(res.statusCode, 200)
+            assert.equal(res.headers['content-type'], 'image/jpeg')
+            assert(Buffer.from(res.body).equals(await stored(`${ originalKey(url) }_Cover_JPEG1_100_100`)))
+            const profile0 = await proxy(serve('as-jpeg-0.jpg', jpeg), 'format=jpeg&width=100&height=100')
+            assert(Buffer.from(res.body).equals(profile0.body), 'JPEG bytes differ from profile 0')
+        })
+
+        it('should refuse an undefined profile without fetching', async function() {
+            for (const value of ['2', '-1', '1.5', 'abc', '', '01']) {
+                const name = `refused-${ encodeURIComponent(value) }.jpg`
+                const url = serve(name, jpeg)
+                const res = await proxy(url, `format=webp&mode=fit&width=100&enc=${ encodeURIComponent(value) }`)
+                assert.equal(res.statusCode, 400, `enc=${ value }`)
+                assert.equal(res.body.error.name, 'invalid_param', `enc=${ value }`)
+                assert.equal(requests.get(`/${ name }`), undefined, `enc=${ value } fetched`)
+                assert.equal(await storeExists(proxyStore, originalKey(url)), false, `enc=${ value } stored`)
+            }
+        })
+    })
+
     describe('failed fetches', function() {
         const fixturePort = port + 20
         const resetPort = port + 21

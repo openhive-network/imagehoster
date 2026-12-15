@@ -195,6 +195,20 @@ describe('accel redirect', function() {
             assert.equal((await sharp(res.raw).metadata()).width, 100)
         })
 
+        it('should redirect a stored encoder profile variant', async function() {
+            this.slow(2000)
+            const url = sourceUrl('profile.jpg')
+            const query = `/p/${ base58Enc(url) }?format=webp&mode=fit&width=100&enc=1`
+            const fresh = await service.get(query, capable)
+            assert.equal(fresh.statusCode, 200)
+            assert.equal(fresh.headers['x-accel-redirect'], undefined)
+            const hit = await service.get(query, capable)
+            assert.equal(hit.statusCode, 200)
+            assert.equal(hit.headers['x-accel-redirect'], `/_store/proxy_store/${ partitioned(urlHash(url)) }_Fit_WEBP1_100`)
+            assert.equal(hit.headers['content-type'], 'image/webp')
+            assert.equal(hit.raw.length, 0)
+        })
+
         it('should redirect a stored upload when the request is from nginx', async function() {
             const hash = uploadHash(fixture)
             service.store('upload_store', partitioned(hash), fixture)

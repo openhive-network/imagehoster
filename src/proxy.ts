@@ -233,6 +233,43 @@ interface ProxyOptions {
     mode: ScalingMode
     /** Output format for the proxied image. */
     format: OutputFormat
+    /** Index into ENCODER_PROFILES; always 0 for OutputFormat.Match. */
+    encoder: number
+}
+
+interface EncoderProfile {
+    /** WebP options for a single frame of a source of contentType. */
+    webp(contentType: string): Sharp.WebpOptions
+    /** WebP options for an animation. */
+    animatedWebp: Sharp.WebpOptions
+}
+
+const LOSSLESS_SOURCES = new Set(['image/png', 'image/gif'])
+const LOSSY_WEBP: Sharp.WebpOptions = {quality: 85, smartSubsample: true, alphaQuality: 100}
+
+/**
+ * Encoder settings selected by the `enc` query parameter, a profile number.
+ * Profiles above 0 are part of the store key, so a profile's settings must
+ * never change once deployed: a change is a new profile.
+ */
+const ENCODER_PROFILES: EncoderProfile[] = [
+    // sharp's defaults, with convertImage's alphaQuality
+    {webp: () => ({}), animatedWebp: {alphaQuality: 100}},
+    {
+        webp: (contentType) => LOSSLESS_SOURCES.has(contentType) ? {lossless: true} : LOSSY_WEBP,
+        animatedWebp: LOSSY_WEBP
+    }
+]
+
+function parseEncoder(value: any): number {
+    if (value === undefined) {
+        return 0
+    }
+    const profile = ENCODER_PROFILES.findIndex((_, index) => value === String(index))
+    if (profile === -1) {
+        throw new APIError({message: 'Invalid encoder profile', code: APIError.Code.InvalidParam})
+    }
+    return profile
 }
 
 function parseUrl(value: string): URL {
@@ -285,7 +322,9 @@ function parseOptions(query: {[key: string]: any}): ProxyOptions {
     default:
         throw new APIError({message: 'Invalid output format', code: APIError.Code.InvalidParam})
     }
-    return {width, height, mode, format}
+    const encoder = parseEncoder(query['enc'])
+    // accepted for match so a client need not branch on format, but match keeps the source's encoding
+    return {width, height, mode, format, encoder: format === OutputFormat.Match ? 0 : encoder}
 }
 
 function getImageKey(origKey: string, options: ProxyOptions): string {
@@ -293,7 +332,7 @@ function getImageKey(origKey: string, options: ProxyOptions): string {
         // follow legacy key convention where possible
         return `${ origKey }_${ options.width || 0 }x${ options.height || 0 }`
     }
-    const rv = [origKey, ScalingMode[options.mode], OutputFormat[options.format]]
+    const rv = [origKey, ScalingMode[options.mode], OutputFormat[options.format] + (options.encoder || '')]
     if (options.width) {
         rv.push(options.width.toFixed(0))
     }
@@ -558,7 +597,7 @@ async function encodeStatic(image: Sharp.Sharp, metadata: Sharp.Metadata, origCo
         break
     case OutputFormat.WEBP:
         contentType = 'image/webp'
-        image.webp({force: true})
+        image.webp({...ENCODER_PROFILES[options.encoder].webp(origContentType), force: true})
         break
     case OutputFormat.GIF:
         contentType = 'image/gif'
@@ -576,7 +615,7 @@ async function encodeAnimated(origData: Buffer, metadata: Sharp.Metadata, format
     if (format === 'gif') {
         image.gif({effort: ANIMATED_GIF_EFFORT})
     } else {
-        image.webp({alphaQuality: 100})
+        image.webp(ENCODER_PROFILES[options.encoder].animatedWebp)
     }
     return image.toBuffer()
 }
