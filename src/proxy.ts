@@ -14,7 +14,7 @@ import * as opentracing from 'opentracing'
 
 import {accelRedirect} from './accel-redirect'
 import {imageBlacklist} from './blacklist'
-import {getKeyNameFromHash, KoaContext, proxyStore, uploadStore} from './common'
+import {getKeyNameFromHash, KoaContext, proxyStore, resolveUploadStore} from './common'
 import {APIError} from './error'
 import {clearFetchFailure, FetchFailure, getFetchFailure, recordFetchFailure} from './fetch-failures'
 import {assertAcceptedImage} from './image-policy'
@@ -31,6 +31,23 @@ if (process.env.JAEGER_SERVICE_NAME) {
 }
 
 const SERVICE_URL = new URL(config.get('service_url'))
+
+// hosts (host[:port]) whose /DQm... paths are our own uploads, over http or https
+const OWN_HOSTS = new Set<string>([
+    SERVICE_URL.host,
+    ...(config.has('own_hosts') ? config.get('own_hosts') as string[] : []).map((host) => new URL(`http://${ host }`).host)
+])
+const UPLOAD_PATH = /^\/DQm[1-9A-HJ-NP-Za-km-z]{44}(\/|$)/
+const LEGACY_PROXY_PATH = /^\/\d+x\d+\/(.+)$/
+
+/**
+ * The 404 for an upload in no upload store, after giving the response a short
+ * Cache-Control: the upload may still arrive.
+ */
+export function uploadNotFound(ctx: KoaContext) {
+    ctx.set('Cache-Control', 'public,max-age=600')
+    return new APIError({code: APIError.Code.NotFound, info: {msg: 'Upload not found'}})
+}
 
 // Sharp defaults to one libvips thread per core in every worker process;
 // 0 keeps that default.
@@ -283,6 +300,40 @@ function parseUrl(value: string): URL {
         throw new APIError({cause: cause as Error, code: APIError.Code.InvalidProxyUrl})
     }
     return url
+}
+
+function isOwnHost(url: URL) {
+    return (url.protocol === 'http:' || url.protocol === 'https:') && OWN_HOSTS.has(url.host)
+}
+
+/**
+ * The URL that a URL of our own wraps through /p/<b58url> or /<W>x<H>/<url>,
+ * repeatedly; url itself when it wraps none. Throws InvalidProxyUrl for a /p/
+ * that does not decode.
+ */
+function unwrapOwnUrl(url: URL): URL {
+    while (isOwnHost(url)) {
+        if (url.pathname.slice(0, 3) === '/p/') {
+            url = parseUrl(url.pathname.slice(3))
+            continue
+        }
+        const legacy = LEGACY_PROXY_PATH.exec(url.pathname)
+        if (!legacy) {
+            break
+        }
+        try {
+            url = new URL(legacy[1] + url.search)
+        } catch (error) {
+            // not a legacy proxy URL after all, proxied as it is
+            break
+        }
+    }
+    return url
+}
+
+/** Whether a query asks for a resized or re-encoded image. */
+export function hasProxyOptions(query: {[key: string]: any}) {
+    return ['width', 'height', 'mode', 'format', 'enc'].some((key) => query[key] !== undefined)
 }
 
 function parseOptions(query: {[key: string]: any}): ProxyOptions {
@@ -782,15 +833,29 @@ export async function proxyHandler(ctx: KoaContext) {
     APIError.assert(ctx.method === 'GET', APIError.Code.InvalidMethod)
     APIError.assertParams(ctx.params, ['url'])
 
-    const options = parseOptions(ctx.query)
-    let url = parseUrl(ctx.params.url)
-
-    // console.log('url is: ',url);
-
-    // resolve double proxied images
-    while (url.origin === SERVICE_URL.origin && url.pathname.slice(0, 2) === '/p') {
-        url = parseUrl(url.pathname.slice(3))
+    try {
+        await proxyUrl(ctx, unwrapOwnUrl(parseUrl(ctx.params.url)), proxyHandlerSpan)
+    } finally {
+        proxyHandlerSpan.finish()
     }
+}
+
+/** Serve the upload hash resized and re-encoded as the request's query asks. */
+export async function proxyUpload(ctx: KoaContext, hash: string) {
+    const url = new URL(`/${ hash }`, SERVICE_URL)
+    if (!UPLOAD_PATH.test(url.pathname)) {
+        throw uploadNotFound(ctx)
+    }
+    const span = tracer.startSpan('proxyUpload', {childOf: tracer.extract(opentracing.FORMAT_HTTP_HEADERS, ctx.headers) || undefined})
+    try {
+        await proxyUrl(ctx, url, span)
+    } finally {
+        span.finish()
+    }
+}
+
+async function proxyUrl(ctx: KoaContext, url: URL, proxyHandlerSpan: opentracing.Span) {
+    const options = parseOptions(ctx.query)
 
     if (options.width) {
         APIError.assert(Number.isFinite(options.width), 'Invalid width')
@@ -811,23 +876,21 @@ export async function proxyHandler(ctx: KoaContext) {
         ctx.log.debug('URL %s is not blacklisted', url.toString())
     }
 
-    // where the original image is/will be stored
-    let origStore: AbstractBlobStore
+    // where the original image is/will be stored; an upload's store is
+    // resolved once it is needed
+    let origStore: AbstractBlobStore = proxyStore
     let origKey: string
 
-    const origIsUpload = SERVICE_URL.origin === url.origin && url.pathname[1] === 'D'
+    // our own uploads are read from the upload stores, never fetched or
+    // stored a second time
+    const origIsUpload = isOwnHost(url) && UPLOAD_PATH.test(url.pathname)
     ctx.tag({is_upload: origIsUpload})
     if (origIsUpload) {
-        // ctx.log.debug('origIsUpload')
-        // if we are proxying or own image use the uploadStore directly
-        // to avoid storing two copies of the same data
-        origStore = uploadStore
         origKey = getKeyNameFromHash(url.pathname.slice(1).split('/')[0])
     } else {
         const urlHash = createHash('sha1')
             .update(url.toString())
             .digest()
-        origStore = proxyStore
         origKey = 'U' + multihash.toB58String(
             multihash.encode(urlHash, 'sha1')
         )
@@ -856,13 +919,11 @@ export async function proxyHandler(ctx: KoaContext) {
             if (urlStatus === 'blacklisted') {
                 ctx.status = 451
                 ctx.set('Cache-Control', 'public, max-age=86400')
-                proxyHandlerSpan.finish()
                 return
             }
             if (urlStatus === 'unknown') {
                 ctx.status = 403
                 ctx.set('Cache-Control', 'no-cache, no-store')
-                proxyHandlerSpan.finish()
                 return
             }
         }
@@ -896,7 +957,6 @@ export async function proxyHandler(ctx: KoaContext) {
                 ctx.body = stream
             }
             streamSpan.finish()
-            proxyHandlerSpan.finish()
             return
         }
         // left behind by a write that failed after creating the key
@@ -909,7 +969,18 @@ export async function proxyHandler(ctx: KoaContext) {
     // check if we have the original
     let origData: Buffer
     let contentType: string
-    const origIsStored = await storeExists(origStore, origKey)
+    let origIsStored: boolean
+    if (origIsUpload) {
+        const upload = await resolveUploadStore(origKey)
+        if (!upload) {
+            throw uploadNotFound(ctx)
+        }
+        ctx.tag({upload_store: upload.name})
+        origStore = upload.store
+        origIsStored = true
+    } else {
+        origIsStored = await storeExists(origStore, origKey)
+    }
     if (origIsStored) {
         ctx.tag({store: 'original'})
         const readSpan = tracer.startSpan('reading original image from store', {childOf: proxyHandlerSpan})
@@ -919,7 +990,6 @@ export async function proxyHandler(ctx: KoaContext) {
         contentType = await assertAcceptedImage(origData)
         readSpan.finish()
     } else {
-        APIError.assert(origIsUpload === false, 'Upload not found')
         if (FETCH_FAIL_ENABLED) {
             await refuseFailedFetch(ctx, origKey)
         }
@@ -1042,5 +1112,4 @@ export async function proxyHandler(ctx: KoaContext) {
         ? 'private, no-store'
         : 'public,max-age=29030400,immutable')
     ctx.body = rv
-    proxyHandlerSpan.finish()
 }

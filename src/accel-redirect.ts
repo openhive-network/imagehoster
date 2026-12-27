@@ -2,10 +2,10 @@
 
 import config from 'config'
 
-import {KoaContext} from './common'
+import {KoaContext, UploadStoreName} from './common'
 import {parseBool} from './utils'
 
-export type StoreName = 'proxy_store' | 'upload_store'
+export type StoreName = 'proxy_store' | UploadStoreName
 
 /** Set by nginx on proxied requests; requests without it are always streamed. */
 const CAPABLE_HEADER = 'X-Accel-Capable'
@@ -16,8 +16,8 @@ const prefix = config.has('accel_redirect.prefix')
     : '/_store'
 
 // only fs stores have a file nginx can open
-const accelStores = new Set((['proxy_store', 'upload_store'] as StoreName[])
-    .filter((name) => config.get(`${ name }.type`) === 'fs'))
+const accelStores = new Set((['proxy_store', 'upload_store', 'pre_fork_upload_store'] as StoreName[])
+    .filter((name) => config.has(name) && config.get(`${ name }.type`) === 'fs'))
 
 /**
  * Answer a store hit with an empty 200 carrying `X-Accel-Redirect: <prefix>/<store>/<key>`,

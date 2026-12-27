@@ -42,6 +42,11 @@ rpc_node = 'https://api.hive.blog'
 # url where service is running
 service_url = 'http://localhost:8800'
 
+# hosts, besides service_url's, whose /DQm... URLs (http or https) are our own
+# uploads: proxy requests for them are served from the upload stores, never
+# fetched or stored as proxy originals. A host with a port is written host:port
+own_hosts = ['steemitimages.com', 'cdn.steemitimages.com', 'images.steemitimages.com']
+
 # default user avatar, should be a png minimum 512x512
 default_avatar = 'https://images.hive.blog/DQmb2HNSGKN3pakguJ4ChCRjgkVuDN9WniFRPmrxoJ4sjR4'
 # default user cover, should be a png minimum 1344x240
@@ -92,7 +97,8 @@ app_account = 'hive.blog'
 # storage_partitioning = false
 
 # answer hits on an fs store with an empty 200 and 'X-Accel-Redirect:
-# <prefix>/<store>/<key>' (store = 'proxy_store' or 'upload_store') so nginx
+# <prefix>/<store>/<key>' (store = 'proxy_store', 'upload_store' or
+# 'pre_fork_upload_store', the store the file was found in) so nginx
 # sends the file; only for requests carrying 'X-Accel-Capable: 1', which nginx
 # sets. nginx maps each '<prefix>/<store>/' to that store's host directory in
 # an internal location, see README
@@ -107,6 +113,12 @@ prefix = '/_store'
 # where to keep uploaded images
 [upload_store]
 type = 'memory'
+
+# optional, read-only: uploads made before the fork, same keys as upload_store.
+# An upload missing from upload_store is looked up here; nothing is written here
+# [pre_fork_upload_store]
+# type = 'fs'
+# path = '/storage/steemitimages'
 
 # proxy whitelist: only serve proxy URLs referenced on the Hive blockchain
 [whitelist]

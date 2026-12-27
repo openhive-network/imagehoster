@@ -23,7 +23,7 @@ class Service {
 
     constructor(readonly port: number, env: {[k: string]: string}, nodeConfig: any) {
         const conf: any = {...nodeConfig}
-        for (const store of ['proxy_store', 'upload_store']) {
+        for (const store of ['proxy_store', 'upload_store', 'pre_fork_upload_store']) {
             if (!conf[store]) {
                 this.dirs[store] = fs.mkdtempSync(path.join(os.tmpdir(), `imagehoster-accel-${ store }-`))
                 conf[store] = {type: 'fs', path: this.dirs[store]}
@@ -219,6 +219,17 @@ describe('accel redirect', function() {
             assert.equal(res.headers['cache-control'], 'public,max-age=29030400,immutable')
             assert.equal(res.raw.length, 0)
             assert.equal((await service.responseLog('accel-upload')).served, 'accel')
+        })
+
+        it('should redirect to the pre-fork store an upload found only there', async function() {
+            const data = await sharp({create: {width: 8, height: 8, channels: 3, background: '#102030'}}).png().toBuffer()
+            const hash = uploadHash(data)
+            service.store('pre_fork_upload_store', partitioned(hash), data)
+            const res = await service.get(`/${ hash }/image.png`, capable)
+            assert.equal(res.statusCode, 200)
+            assert.equal(res.headers['x-accel-redirect'], `/_store/pre_fork_upload_store/${ partitioned(hash) }`)
+            assert.equal(res.headers['content-type'], 'image/png')
+            assert.equal(res.raw.length, 0)
         })
 
         it('should stream a stored upload to a request without the header', async function() {
