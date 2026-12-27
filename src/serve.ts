@@ -4,8 +4,9 @@ import streamHead from 'stream-head/dist-es6'
 
 import {accelRedirect} from './accel-redirect'
 import {imageBlacklist} from './blacklist'
-import {getKeyNameFromHash, KoaContext, uploadStore} from './common'
+import {getKeyNameFromHash, KoaContext, resolveUploadStore} from './common'
 import {APIError} from './error'
+import {hasProxyOptions, proxyUpload, uploadNotFound} from './proxy'
 import {mimeMagic} from './utils'
 
 export async function serveHandler(ctx: KoaContext) {
@@ -25,9 +26,19 @@ export async function serveHandler(ctx: KoaContext) {
         ctx.log.debug('Image hash %s is not blacklisted', hash)
     }
 
-    const keyName = getKeyNameFromHash(hash)
+    if (hasProxyOptions(ctx.query)) {
+        await proxyUpload(ctx, hash)
+        return
+    }
 
-    const file = uploadStore.createReadStream(keyName)
+    const keyName = getKeyNameFromHash(hash)
+    const upload = await resolveUploadStore(keyName)
+    if (!upload) {
+        throw uploadNotFound(ctx)
+    }
+    ctx.tag({upload_store: upload.name})
+
+    const file = upload.store.createReadStream(keyName)
     file.on('error', (error: any) => {
         if (error.notFound || error.code === 'NoSuchKey') {
             ctx.res.writeHead(404, 'Not Found')
@@ -44,7 +55,7 @@ export async function serveHandler(ctx: KoaContext) {
 
     ctx.response.set('Content-Type', mimeType)
     ctx.response.set('Cache-Control', 'public,max-age=29030400,immutable')
-    if (accelRedirect(ctx, 'upload_store', keyName)) {
+    if (accelRedirect(ctx, upload.name, keyName)) {
         file.destroy()
     } else {
         ctx.body = stream

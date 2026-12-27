@@ -7,6 +7,7 @@ import config from 'config'
 import {createClient} from 'redis'
 
 import {logger} from './logger'
+import {storeExists} from './utils'
 
 export type RedisClientType = ReturnType<typeof createClient>
 
@@ -76,6 +77,28 @@ function loadStore(key: string): AbstractBlobStore {
 
 export const uploadStore = loadStore('upload_store')
 export const proxyStore = loadStore('proxy_store')
+/** Read-only store of uploads made before the fork, when configured. */
+export const preForkUploadStore = config.has('pre_fork_upload_store') ? loadStore('pre_fork_upload_store') : undefined
+
+export type UploadStoreName = 'upload_store' | 'pre_fork_upload_store'
+
+const uploadStores: Array<{name: UploadStoreName, store: AbstractBlobStore}> = [{name: 'upload_store', store: uploadStore}]
+if (preForkUploadStore) {
+    uploadStores.push({name: 'pre_fork_upload_store', store: preForkUploadStore})
+}
+
+/**
+ * The upload store holding keyName: upload_store, else pre_fork_upload_store,
+ * else undefined. Rejects with the store's error when a lookup fails.
+ */
+export async function resolveUploadStore(keyName: string) {
+    for (const entry of uploadStores) {
+        if (await storeExists(entry.store, keyName)) {
+            return entry
+        }
+    }
+    return undefined
+}
 
 // convert a key like:
 //   U5dtZPvjpfzc3fgGtsoNQq7WLNv8sLT

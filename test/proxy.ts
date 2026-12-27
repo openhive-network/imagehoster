@@ -15,7 +15,7 @@ import * as util from 'util'
 import * as zlib from 'zlib'
 
 import {app} from './../src/app'
-import {ensureRedis, getKeyNameFromHash, proxyStore, uploadStore} from './../src/common'
+import {ensureRedis, getKeyNameFromHash, preForkUploadStore, proxyStore, uploadStore} from './../src/common'
 import {logger} from './../src/logger'
 import {imageBlacklist} from './../src/blacklist'
 import {readStream, storeExists, storeWrite, base58Enc} from './../src/utils'
@@ -1652,6 +1652,133 @@ describe('proxy', function() {
                 assert.equal(resets - resetsBefore, 2)
                 assert(!output.some((r) => r.store === 'fetch-negative'), 'a request was answered from a marker')
             })
+        })
+    })
+
+    describe('own uploads', function() {
+        // own_hosts in config/test.toml lists localhost:63260 but not localhost:63261
+        const ownPort = 63260
+        const foreignPort = 63261
+        const fixture = fs.readFileSync(path.resolve(__dirname, 'test.jpg'))
+        const requests = new Map<number, number>()
+        const sourceServers = [ownPort, foreignPort].map((sourcePort) => http.createServer((req, res) => {
+            requests.set(sourcePort, (requests.get(sourcePort) || 0) + 1)
+            res.writeHead(200, {'Content-Length': fixture.length})
+            res.end(fixture)
+        }))
+
+        before(async function() {
+            await Promise.all(sourceServers.map((server, index) => new Promise<void>((resolve) => {
+                server.listen([ownPort, foreignPort][index], '127.0.0.1', resolve)
+            })))
+        })
+        after(async function() {
+            await Promise.all(sourceServers.map((server) => new Promise((resolve) => server.close(resolve))))
+        })
+
+        let shade = 0
+        /** A distinct small JPEG and its upload key. */
+        async function newUpload() {
+            shade += 1
+            const data = await sharp({create: {width: 400, height: 300, channels: 3, background: {r: shade, g: 64, b: 128}}})
+                .jpeg()
+                .toBuffer()
+            const digest = crypto.createHash('sha256').update('ImageSigningChallenge').update(data).digest()
+            const hash = 'D' + multihash.toB58String(multihash.encode(digest, 'sha2-256'))
+            return {data, hash, key: getKeyNameFromHash(hash)}
+        }
+
+        function proxy(url: string, query = 'width=100') {
+            return needle('get', `http://localhost:${ port }/p/${ base58Enc(url) }?${ query }`)
+        }
+
+        it('should serve and resize an upload found only in the pre-fork store', async function() {
+            const {data, hash, key} = await newUpload()
+            await storeWrite(preForkUploadStore!, key, data)
+            const original = await needle('get', `http://localhost:${ port }/${ hash }/x.jpg`)
+            assert.equal(original.statusCode, 200)
+            assert.equal(original.headers['content-type'], 'image/jpeg')
+            assert(original.raw.equals(data), 'pre-fork upload was not served')
+
+            const resized = await needle('get', `http://localhost:${ port }/${ hash }/x.jpg?width=100`)
+            assert.equal(resized.statusCode, 200)
+            assert.equal((await sharp(resized.raw).metadata()).width, 100)
+            assert(await storeExists(proxyStore, `${ key }_Cover_Match_100`), 'resized variant was not stored')
+            assert.equal(await storeExists(uploadStore, key), false, 'pre-fork upload was copied')
+        })
+
+        it('should prefer the upload store to the pre-fork store', async function() {
+            const post = await newUpload()
+            const pre = await newUpload()
+            await storeWrite(uploadStore, post.key, post.data)
+            await storeWrite(preForkUploadStore!, post.key, pre.data)
+            const res = await needle('get', `http://localhost:${ port }/${ post.hash }`)
+            assert.equal(res.statusCode, 200)
+            assert(res.raw.equals(post.data), 'pre-fork copy was served')
+        })
+
+        it('should resize an upload under any own host without fetching or storing an original', async function() {
+            const pre = await newUpload()
+            const post = await newUpload()
+            await storeWrite(preForkUploadStore!, pre.key, pre.data)
+            await storeWrite(uploadStore, post.key, post.data)
+            const urls = [
+                `https://steemitimages.com/${ pre.hash }/x.jpg`,
+                `http://cdn.steemitimages.com/${ post.hash }/x.jpg`,
+                `http://localhost:${ ownPort }/${ pre.hash }/x.jpg`,
+                `http://localhost:${ ownPort }/${ post.hash }`
+            ]
+            for (const url of urls) {
+                const res = await proxy(url)
+                assert.equal(res.statusCode, 200, url)
+                assert.equal((await sharp(res.raw).metadata()).width, 100, url)
+                assert.equal(await storeExists(proxyStore, originalKey(url)), false, `${ url } stored as a proxy original`)
+            }
+            assert.equal(requests.get(ownPort), undefined, 'an own host was fetched')
+        })
+
+        it('should unwrap /WxH/ and /p/ URLs on own hosts', async function() {
+            const {data, hash, key} = await newUpload()
+            await storeWrite(preForkUploadStore!, key, data)
+            const inner = `https://cdn.steemitimages.com/${ hash }/x.jpg`
+            const legacy = `https://images.steemitimages.com/0x0/${ inner }`
+            const urls = [legacy, `http://localhost:${ port }/p/${ base58Enc(legacy) }?width=50`]
+            for (const url of urls) {
+                const res = await proxy(url, 'width=120')
+                assert.equal(res.statusCode, 200, url)
+                assert.equal((await sharp(res.raw).metadata()).width, 120, url)
+                assert.equal(await storeExists(proxyStore, originalKey(url)), false, `${ url } stored as a proxy original`)
+            }
+            assert.equal(await storeExists(proxyStore, originalKey(inner)), false)
+            assert(await storeExists(proxyStore, `${ key }_Cover_Match_120`), 'variant not keyed by the upload')
+        })
+
+        it('should fetch and store /DQm... URLs on other hosts as proxy originals', async function() {
+            const {hash} = await newUpload()
+            const url = `http://localhost:${ foreignPort }/file/peakd-hive/foo/${ hash }.png`
+            const direct = `http://localhost:${ foreignPort }/${ hash }/x.jpg`
+            for (const source of [url, direct]) {
+                const res = await proxy(source)
+                assert.equal(res.statusCode, 200, source)
+                assert(await storeExists(proxyStore, originalKey(source)), `${ source } original not stored`)
+            }
+            assert.equal(requests.get(foreignPort), 2)
+        })
+
+        it('should answer 404 for an upload in neither store', async function() {
+            const {hash} = await newUpload()
+            const responses = [
+                await needle('get', `http://localhost:${ port }/${ hash }/x.jpg`),
+                await needle('get', `http://localhost:${ port }/${ hash }/x.jpg?width=100`),
+                await proxy(`https://steemitimages.com/${ hash }/x.jpg`),
+                await proxy(`http://localhost:${ ownPort }/${ hash }/x.jpg`)
+            ]
+            for (const res of responses) {
+                assert.equal(res.statusCode, 404)
+                assert.equal(res.body.error.name, 'not_found')
+                assert.equal(res.headers['cache-control'], 'public,max-age=600')
+            }
+            assert.equal(requests.get(ownPort), undefined, 'an own host was fetched')
         })
     })
 

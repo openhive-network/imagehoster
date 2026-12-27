@@ -12,6 +12,7 @@ worker_stop_timeout_ms = 'WORKER_STOP_TIMEOUT_MS'
 log_level = 'LOG_LEVEL'
 log_output = 'LOG_OUTPUT'
 service_url = 'SERVICE_URL'
+own_hosts = {__name = 'OWN_HOSTS', __format = 'json'}
 default_avatar = 'DEFAULT_AVATAR'
 redis_url = 'REDIS_URL'
 rpc_node = 'RPC_NODE'
@@ -31,6 +32,11 @@ domainAllowList = 'DOMAIN_ALLOWLIST_FILE'
 type = 'UPLOAD_STORAGE_TYPE'
 fs_store_path = 'UPLOAD_STORAGE_FS_PATH'
 s3_bucket = 'UPLOAD_S3_BUCKET'
+
+[pre_fork_upload_store]
+type = 'PRE_FORK_UPLOAD_STORAGE_TYPE'
+path = 'PRE_FORK_UPLOAD_STORAGE_FS_PATH'
+s3_bucket = 'PRE_FORK_UPLOAD_S3_BUCKET'
 
 [proxy_store]
 type = 'PROXY_STORAGE_TYPE'

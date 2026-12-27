@@ -319,6 +319,21 @@ supervising that many workers:
   default 30000) is killed with SIGKILL (`worker did not stop in time, killing it`).
 * On SIGTERM or SIGINT the master stops all workers the same way, respawns none, and exits 0.
 
+### Uploads and the pre-fork store
+
+An upload key (`DQm...`) is looked up in `upload_store`, then in the optional, read-only
+`pre_fork_upload_store` (same shape as `upload_store`; `PRE_FORK_UPLOAD_STORAGE_TYPE`,
+`PRE_FORK_UPLOAD_STORAGE_FS_PATH`, `PRE_FORK_UPLOAD_S3_BUCKET`), and answered 404
+(`Cache-Control: public,max-age=600`) when neither has it. New uploads are written to
+`upload_store` only. `/<hash>` with any of `width`, `height`, `mode`, `format` or `enc` in
+its query is resized like `/p/`.
+
+A proxy URL (`/p/...`, `/<W>x<H>/...`) whose path is `/DQm<44 base58>` on one of our own hosts -
+the `service_url` host and `own_hosts` (`OWN_HOSTS`, a JSON list; default `steemitimages.com`,
+`cdn.steemitimages.com`, `images.steemitimages.com`), over http or https - is served from the
+upload stores: it is never fetched and no `U...` original is stored for it. `/p/` and
+`/<W>x<H>/` URLs on our own hosts are unwrapped to the URL they wrap first.
+
 ### Serving store hits through nginx (X-Accel-Redirect)
 
 With `accel_redirect.enabled` (`ACCEL_REDIRECT_ENABLED`, default false), a hit on an `fs` store -
@@ -327,7 +342,8 @@ through node when the request carries `X-Accel-Capable: 1`. The service still re
 16 KB, to sniff `Content-Type` and to regenerate an empty stored variant, and then answers 200
 with an empty body, the usual `Content-Type` and `Cache-Control`, and
 `X-Accel-Redirect: <prefix>/<store>/<key>`: `<prefix>` is `accel_redirect.prefix`
-(`ACCEL_REDIRECT_PREFIX`, default `/_store`), `<store>` is `proxy_store` or `upload_store`, and
+(`ACCEL_REDIRECT_PREFIX`, default `/_store`), `<store>` is `proxy_store`, `upload_store` or
+`pre_fork_upload_store` (the store the file was found in), and
 `<key>` is the key inside the store (`XX/<hash>...` with `storage_partitioning`). The request
 log line of such a response carries `served: "accel"`; its `ms` does not include the body
 transfer. Requests without the header, memory and s3 stores, and freshly resized images are
@@ -349,6 +365,12 @@ location /_store/proxy_store/ {
 location /_store/upload_store/ {
     internal;
     alias /storage2/hiveimages/;
+    sendfile on;
+    aio threads;
+}
+location /_store/pre_fork_upload_store/ {
+    internal;
+    alias /storage2/steemitimages/;
     sendfile on;
     aio threads;
 }
