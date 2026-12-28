@@ -13,6 +13,7 @@ import sharp from 'sharp'
 import {URL} from 'url'
 import * as util from 'util'
 import * as zlib from 'zlib'
+import config from 'config'
 
 import {app} from './../src/app'
 import {ensureRedis, getKeyNameFromHash, preForkUploadStore, proxyStore, uploadStore} from './../src/common'
@@ -1765,20 +1766,84 @@ describe('proxy', function() {
             assert.equal(requests.get(foreignPort), 2)
         })
 
-        it('should answer 404 for an upload in neither store', async function() {
-            const {hash} = await newUpload()
+        it('should answer 404 for an upload in neither store on the service host', async function() {
+            const {hash, key} = await newUpload()
             const responses = [
                 await needle('get', `http://localhost:${ port }/${ hash }/x.jpg`),
                 await needle('get', `http://localhost:${ port }/${ hash }/x.jpg?width=100`),
-                await proxy(`https://steemitimages.com/${ hash }/x.jpg`),
-                await proxy(`http://localhost:${ ownPort }/${ hash }/x.jpg`)
+                await proxy(`http://localhost:${ port }/${ hash }/x.jpg`)
             ]
             for (const res of responses) {
                 assert.equal(res.statusCode, 404)
                 assert.equal(res.body.error.name, 'not_found')
                 assert.equal(res.headers['cache-control'], 'public,max-age=600')
             }
-            assert.equal(requests.get(ownPort), undefined, 'an own host was fetched')
+            assert.equal(await storeExists(proxyStore, originalKey(`http://localhost:${ port }/${ hash }/x.jpg`)), false)
+            assert.equal(await storeExists(proxyStore, `${ key }_Cover_Match_100`), false)
+        })
+
+        it('should proxy an own-host upload in neither store from its host', async function() {
+            const {hash, key} = await newUpload()
+            const url = `http://localhost:${ ownPort }/${ hash }/x.png`
+            const before = requests.get(ownPort) || 0
+            for (const width of [100, 100, 200]) {
+                const res = await proxy(url, `width=${ width }`)
+                assert.equal(res.statusCode, 200)
+                assert.equal((await sharp(res.raw).metadata()).width, width)
+            }
+            assert.equal((requests.get(ownPort) || 0) - before, 1, 'source not fetched exactly once')
+            assert(await storeExists(proxyStore, originalKey(url)), 'original not stored')
+            assert.equal(await storeExists(proxyStore, `${ key }_Cover_Match_100`), false, 'variant keyed by the upload')
+            assert.equal(await storeExists(uploadStore, key), false, 'fetched copy written as an upload')
+        })
+
+        describe('with the whitelist answering unknown', function() {
+            const cfg = config as any
+            const apiPort = 63262
+            const apiServer = http.createServer((req, res) => {
+                req.resume()
+                req.on('end', () => {
+                    res.writeHead(200, {'Content-Type': 'application/json'})
+                    res.end('"unknown"')
+                })
+            })
+
+            before(async function() {
+                await new Promise<void>((resolve) => apiServer.listen(apiPort, '127.0.0.1', resolve))
+                const get = config.get.bind(config)
+                const has = config.has.bind(config)
+                cfg.get = (key: string) => {
+                    if (key === 'whitelist.enabled') { return true }
+                    if (key === 'whitelist.apiUrl') { return `http://127.0.0.1:${ apiPort }` }
+                    return get(key)
+                }
+                cfg.has = (key: string) => key === 'whitelist.apiUrl' || has(key)
+            })
+            after(async function() {
+                delete cfg.get
+                delete cfg.has
+                await new Promise((resolve) => apiServer.close(resolve))
+            })
+
+            it('should refuse an own-host upload in neither store with 403', async function() {
+                const {hash} = await newUpload()
+                const url = `http://localhost:${ ownPort }/${ hash }/x.png`
+                const before = requests.get(ownPort) || 0
+                const res = await proxy(url)
+                assert.equal(res.statusCode, 403)
+                assert.equal(res.headers['cache-control'], 'no-cache, no-store')
+                assert.equal((requests.get(ownPort) || 0) - before, 0, 'an own host was fetched')
+                assert.equal(await storeExists(proxyStore, originalKey(url)), false)
+            })
+
+            it('should still serve an own-host upload held in a store', async function() {
+                const {data, hash, key} = await newUpload()
+                await storeWrite(preForkUploadStore!, key, data)
+                const url = `https://steemitimages.com/${ hash }/x.jpg`
+                const res = await proxy(url)
+                assert.equal(res.statusCode, 200)
+                assert.equal(await storeExists(proxyStore, originalKey(url)), false, 'stored as a proxy original')
+            })
         })
     })
 
