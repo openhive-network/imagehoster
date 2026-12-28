@@ -854,7 +854,16 @@ export async function proxyUpload(ctx: KoaContext, hash: string) {
     }
 }
 
-async function proxyUrl(ctx: KoaContext, url: URL, proxyHandlerSpan: opentracing.Span) {
+/**
+ * Serve url as the request's query asks. An own-host /DQm... url is read from
+ * the upload stores (origIsUpload); when neither holds it, a url on another
+ * host than service_url is proxied from that host like any other url, and one
+ * on the service_url host is a 404.
+ */
+async function proxyUrl(
+    ctx: KoaContext, url: URL, proxyHandlerSpan: opentracing.Span,
+    origIsUpload = isOwnHost(url) && UPLOAD_PATH.test(url.pathname)
+) {
     const options = parseOptions(ctx.query)
 
     if (options.width) {
@@ -883,7 +892,6 @@ async function proxyUrl(ctx: KoaContext, url: URL, proxyHandlerSpan: opentracing
 
     // our own uploads are read from the upload stores, never fetched or
     // stored a second time
-    const origIsUpload = isOwnHost(url) && UPLOAD_PATH.test(url.pathname)
     ctx.tag({is_upload: origIsUpload})
     if (origIsUpload) {
         origKey = getKeyNameFromHash(url.pathname.slice(1).split('/')[0])
@@ -973,7 +981,13 @@ async function proxyUrl(ctx: KoaContext, url: URL, proxyHandlerSpan: opentracing
     if (origIsUpload) {
         const upload = await resolveUploadStore(origKey)
         if (!upload) {
-            throw uploadNotFound(ctx)
+            if (url.host === SERVICE_URL.host) {
+                throw uploadNotFound(ctx)
+            }
+            // an upload made elsewhere (Steemit after the fork); its host
+            // still serves it
+            ctx.log.debug({orig_key: origKey}, 'upload %s in no upload store, proxying %s', origKey, url.toString())
+            return proxyUrl(ctx, url, proxyHandlerSpan, false)
         }
         ctx.tag({upload_store: upload.name})
         origStore = upload.store

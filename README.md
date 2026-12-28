@@ -334,6 +334,11 @@ the `service_url` host and `own_hosts` (`OWN_HOSTS`, a JSON list; default `steem
 upload stores: it is never fetched and no `U...` original is stored for it. `/p/` and
 `/<W>x<H>/` URLs on our own hosts are unwrapped to the URL they wrap first.
 
+When neither upload store holds the `DQm...` (Steemit kept accepting uploads after the fork,
+and Hive posts still link them), a URL on an `own_hosts` host falls back to the ordinary proxy
+path: whitelist check, fetch from the URL's own host, `U...` original in `proxy_store`. Only a
+URL on the `service_url` host itself, which has no other origin, is answered 404.
+
 ### Serving store hits through nginx (X-Accel-Redirect)
 
 With `accel_redirect.enabled` (`ACCEL_REDIRECT_ENABLED`, default false), a hit on an `fs` store -
