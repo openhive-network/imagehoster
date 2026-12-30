@@ -89,6 +89,10 @@ duration = 604800000 # in ms (=1 week)
 max = 300 # max requests within duration
 reputation = 10 # minimum reputation needed for upload
 app_account = 'hive.blog'
+# accounts whose uploads are neither counted nor refused by the rate limit
+# above; all other upload checks still apply to them. From the environment as
+# a comma-separated list, e.g. UPLOAD_LIMIT_EXEMPT_ACCOUNTS='probe1,probe2'
+exempt_accounts = []
 
 # Enable 2-character directory partitioning for stored images.
 # When true, images are stored under XX/hash instead of flat hash.

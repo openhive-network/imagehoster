@@ -6,3 +6,7 @@ own_hosts = ['steemitimages.com', 'cdn.steemitimages.com', 'images.steemitimages
 
 [pre_fork_upload_store]
 type = 'memory'
+
+[upload_limits]
+max = 3
+exempt_accounts = ['bar', 'cpcensorshiptest', 'lowrep']
