@@ -93,6 +93,47 @@ async function getRatelimit(account: string): Promise<RateLimit> {
         total: max
     }
 }
+
+/**
+ * Account names from an `upload_limits.exempt_accounts` value: a list of names,
+ * or a comma-separated string as the environment gives it. Surrounding
+ * whitespace is ignored and empty entries are dropped; an absent value is no
+ * names. Throws on any other type.
+ */
+export function parseAccountList(value: unknown): string[] {
+    if (value === undefined || value === null) {
+        return []
+    }
+    const entries = typeof value === 'string' ? value.split(',') : value
+    if (!Array.isArray(entries) || !entries.every((entry) => typeof entry === 'string')) {
+        throw new Error('Invalid account list, expected a list of names or a comma-separated string')
+    }
+    return entries.map((entry: string) => entry.trim()).filter((entry) => entry.length > 0)
+}
+
+const QUOTA_EXEMPT_ACCOUNTS = new Set(parseAccountList(
+    config.has('upload_limits.exempt_accounts') ? config.get('upload_limits.exempt_accounts') : undefined
+))
+
+/**
+ * Count an upload against the account's quota and refuse it once the quota is
+ * exhausted; accounts in `upload_limits.exempt_accounts` are neither counted
+ * nor refused. Without Redis the quota is not enforced.
+ */
+async function enforceUploadQuota(ctx: KoaContext, account: string) {
+    if (QUOTA_EXEMPT_ACCOUNTS.has(account)) {
+        return
+    }
+    let limit: RateLimit = {total: 0, remaining: Infinity, reset: 0}
+    try {
+        limit = await getRatelimit(account)
+    } catch (error) {
+        ctx.log.warn(error, 'unable to enforce upload rate limits')
+    }
+
+    APIError.assert(limit.remaining > 0, APIError.Code.QoutaExceeded)
+}
+
 const b64uLookup: Record<string, string> = {
     '/': '_', '_': '/', '+': '-', '-': '+', '=': '.', '.': '='
 }
@@ -206,14 +247,7 @@ export async function uploadHsHandler(ctx: KoaContext) {
     APIError.assert(validSignature, APIError.Code.InvalidSignature)
     APIError.assert(!accountBlacklist.includes(account.name), APIError.Code.Blacklisted)
 
-    let limit: RateLimit = {total: 0, remaining: Infinity, reset: 0}
-    try {
-        limit = await getRatelimit(account.name)
-    } catch (error) {
-        ctx.log.warn(error, 'unable to enforce upload rate limits')
-    }
-
-    APIError.assert(limit.remaining > 0, APIError.Code.QoutaExceeded)
+    await enforceUploadQuota(ctx, account.name)
 
     APIError.assert(repLog10(account.reputation) >= UPLOAD_LIMITS.reputation, APIError.Code.Deplorable)
 
@@ -319,14 +353,7 @@ export async function uploadCsHandler(ctx: KoaContext) {
     APIError.assert(validSignature, APIError.Code.InvalidSignature)
     APIError.assert(!accountBlacklist.includes(account.name), APIError.Code.Blacklisted)
 
-    let limit: RateLimit = {total: 0, remaining: Infinity, reset: 0}
-    try {
-        limit = await getRatelimit(account.name)
-    } catch (error) {
-        ctx.log.warn(error, 'unable to enforce upload rate limits')
-    }
-
-    APIError.assert(limit.remaining > 0, APIError.Code.QoutaExceeded)
+    await enforceUploadQuota(ctx, account.name)
 
     APIError.assert(repLog10(account.reputation) >= UPLOAD_LIMITS.reputation, APIError.Code.Deplorable)
 
@@ -420,14 +447,7 @@ export async function uploadHandler(ctx: KoaContext) {
     APIError.assert(validSignature, APIError.Code.InvalidSignature)
     APIError.assert(!accountBlacklist.includes(account.name), APIError.Code.Blacklisted)
 
-    let limit: RateLimit = {total: 0, remaining: Infinity, reset: 0}
-    try {
-        limit = await getRatelimit(account.name)
-    } catch (error) {
-        ctx.log.warn(error, 'unable to enforce upload rate limits')
-    }
-
-    APIError.assert(limit.remaining > 0, APIError.Code.QoutaExceeded)
+    await enforceUploadQuota(ctx, account.name)
 
     APIError.assert(repLog10(account.reputation) >= UPLOAD_LIMITS.reputation, APIError.Code.Deplorable)
 
